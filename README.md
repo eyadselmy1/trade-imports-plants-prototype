@@ -10,6 +10,7 @@ journey from commodity selection through declaration and confirmation.
 
 - [Platform documentation](src/server/app/docs/README.md)
 - [High-risk-plants set and journey documentation](src/server/app/sets/high-risk-plants/docs/README.md)
+- [Accessible autocomplete guide](src/server/common/components/accessible-autocomplete/README.md)
 
 Run the set's unit suite from the repo root: `npm run test:high-risk-plants`.
 
@@ -103,13 +104,14 @@ for the registered routes and tasks, and
 for real features to follow when extending the journey.
 
 Deployed end-to-end tests for this service live in the shared tests repository
-`trade-imports-ins-tests`, as its `plants` Playwright project alongside
+`trade-imports-ins-tests`, as its `plants` domain (`tests/plants/`) alongside
 `animals`, `animals-admin` and `ins`. See
 [Cross-repo test ownership](src/server/app/docs/test-ownership.md).
 
 - [Requirements](#requirements)
 - [Server-side caching](#server-side-caching)
 - [Redis](#redis)
+- [Call counts](#call-counts)
 - [Proxy](#proxy)
 - [Local development](#local-development)
 - [Auth](#authentication-trade-imports-defra-id-stub)
@@ -120,7 +122,8 @@ Deployed end-to-end tests for this service live in the shared tests repository
 
 ### Node.js
 
-Node 24 or later, and npm 11.6.2 or later — the floor in `engines`.
+Node 26.13.1 or later, and npm 11.6.2 or later — the floor in `engines`.
+`.nvmrc` pins Node 26.13.1.
 
 To use the correct version of Node.js for this application, via nvm:
 
@@ -145,6 +148,70 @@ the same Redis key-value store, similar to how services might have a database.
 All frontend services are given a namespaced prefix that matches the service
 name, so `my-service` has access to everything in Redis prefixed with
 `my-service`.
+
+The client pins the RESP2 protocol. ioredis 6 defaults to RESP3, and RESP2
+keeps the session store's AUTH and SELECT handshake unchanged.
+
+## Call counts
+
+For every page request it handles, the service counts the calls that request
+made to its journey backend, the times it read the signed-in session record
+from the session store, and every call it made to an HTTP dependency, by
+dependency and operation (the journey backend included). Commands sent to the
+session store are not counted there. A page request is every request except
+`GET /health`, `GET /favicon.ico`, the static asset route and `/call-counts`
+itself: form posts, redirects, rendered pages and the 404 page all count. A
+backend call is one call to the journey backend through `backendFetch`,
+counted once even when a refused or slow connection is retried. A session
+resolution is one read of the session record by the auth plugin or by the view
+context; the session state yar loads is not counted.
+
+A request's counts live in an `AsyncLocalStorage` store. hapi gives no public
+hook that runs the whole request inside one async context, so the call-counts
+plugin wraps each request's private `_lifecycle` and `_postCycle` methods to run
+inside the store, the same way `@defra/hapi-tracing` keeps its trace id. A
+view renders outside that async context, so a session resolution is counted
+against the request it is read for rather than through the store.
+
+Running totals are kept per route and served at `GET /call-counts`. `DELETE
+/call-counts` clears them.
+
+```json
+{
+  "service": "trade-imports-plants-frontend",
+  "since": "2026-10-07T12:00:00.000Z",
+  "totals": {
+    "pageRequests": 2,
+    "backendCalls": 3,
+    "sessionResolutions": 4,
+    "externalCalls": {
+      "plants-backend": { "get-fulfilment": 2, "replace-notification": 1 },
+      "address-book": { "list-addresses": 1 }
+    }
+  },
+  "routes": [
+    {
+      "method": "get",
+      "path": "/high-risk-plants/notifications/{id}/origin",
+      "pageRequests": 2,
+      "backendCalls": 3,
+      "sessionResolutions": 4,
+      "externalCalls": {
+        "plants-backend": { "get-fulfilment": 2, "replace-notification": 1 },
+        "address-book": { "list-addresses": 1 }
+      }
+    }
+  ]
+}
+```
+
+| Variable                       | Default                        | Effect                                                                                                                             |
+| ------------------------------ | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `CALL_COUNTS_ENDPOINT_ENABLED` | `true` locally, `false` on CDP | Serves `GET` and `DELETE /call-counts`, which need no sign-in                                                                      |
+| `CALL_COUNTS_METRICS_ENABLED`  | `false` locally, `true` on CDP | Writes one EMF document per page request: `page.request.backend.calls` and `page.request.session.resolutions`, `request.kind=page` |
+
+The performance-test suite reads these counts and reports the ratios; see Call
+ratios in the trade-imports-performance-tests README.
 
 ## Proxy
 
@@ -217,7 +284,7 @@ npm run test:high-risk-plants   # the set's own Vitest suite, no coverage
 npm test                        # the full Vitest suite with coverage
 PORT=3053 npm run test:fit:features
 npm run test:fit:journeys
-npm run lint                    # JS, stylesheet and dependency-cruiser
+npm run lint                    # JS, template comments, stylesheet and dependency-cruiser
 npm run format
 ```
 
@@ -227,6 +294,13 @@ stub-backed and needs no stack.
 `npm run lint:arch` runs Dependency Cruiser over `src/server/app` and enforces
 the L1–L4 layer rules in `.dependency-cruiser.cjs`. Production code cannot use
 test exemptions.
+
+`eslint.config.js` ignores everything `.gitignore` lists, because neostandard
+scopes its own `ignores` to its own layers. It gives Playwright specs the
+browser globals their `page.evaluate` callbacks use, runs the SonarCloud
+quality-gate rules that have ESLint equivalents on `src/server`, and runs the
+house rules in `eslint-rules/code-quality.js`. `npm run lint:templates` checks
+Nunjucks comments for the same tracking references.
 
 ## AUTHENTICATION (trade-imports-defra-id-stub)
 
@@ -259,14 +333,29 @@ front of every page when `PROTOTYPE_PASSWORD` is set (a CDP secret on the
 deployed prototype; see "For maintainers" above). It sits before sign-in, so a
 visitor gives the password first and then signs in as usual.
 
+### Cookie SameSite settings
+
+| Cookie                       | SameSite         | Set by                                                            |
+| ---------------------------- | ---------------- | ----------------------------------------------------------------- |
+| Session cookie               | `Strict`         | fixed in the auth plugin                                          |
+| Defra ID (Bell) state cookie | `Lax` by default | `DEFRA_ID_STATE_COOKIE_SAME_SITE` (`defraId.stateCookieSameSite`) |
+
+The Defra ID callback is a cross-site, top-level navigation. A `Strict` state cookie is not sent on it, so sign-in fails.
+
 ## Docker
 
 ### Development image
 
 > [!TIP]
+<<<<<<< HEAD
 > For Apple Silicon users, you may need to add `--platform linux/amd64` to the
 > `docker run` command to ensure compatibility, for example
 > `docker build --platform=linux/arm64 --no-cache --tag trade-imports-plants-prototype`
+=======
+> On Apple Silicon you may need to add `--platform linux/amd64` to the
+> `docker build` command, for example
+> `docker build --platform=linux/amd64 --no-cache --tag trade-imports-plants-frontend .`
+>>>>>>> upstream/main
 
 Build:
 
@@ -303,11 +392,40 @@ stands up MongoDB, Floci, Redis, the stubs and the real trade-imports
 services, but never this one. This prototype always runs on its own
 stubs, with `npm run dev`, whether or not the stack is running.
 
+<<<<<<< HEAD
 The header's "Address book" link is deliberately dead, stack running or
 not: the address book belongs to the Import Notification Service, which
 this prototype does not include, and there is no setting that points the
 link at a real one, local or deployed. It is never needed to see a change
 made here.
+=======
+```bash
+# from the workspace root
+tim docker up                     # full stack from published images
+tim docker dev                    # built from local source under repos/
+tim docker up -e plants-frontend  # everything except this service (run it via npm run dev)
+```
+
+A cross-repo change must use the **same branch name** in every repository it
+touches: the stack probes each repository for a branch-tagged image and falls
+back to `:latest` per service, so a mismatched name silently picks up someone
+else's image.
+
+## Lighthouse
+
+`npm run lighthouse` seeds its audit targets from the app's own registered
+routes, then runs Lighthouse CI against them.
+
+The set registers journey pages, which supply the derived audit URL list. The
+[Lighthouse guide](src/server/app/sets/high-risk-plants/docs/lighthouse.md)
+covers what each page increment adds, the score floors and the contribution
+steps.
+
+## SonarCloud
+
+Instructions for setting up SonarCloud are in
+[sonar-project.properties](./sonar-project.properties).
+>>>>>>> upstream/main
 
 ## Licence
 
