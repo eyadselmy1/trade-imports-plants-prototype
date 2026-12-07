@@ -5,12 +5,14 @@ export default defineConfig({
     globals: true,
     environment: 'node',
     clearMocks: true,
-    setupFiles: ['./test/setup-obligation-set.js'],
-    // The service default is real mode; the unit suite opts into stub, the same
-    // way the Playwright suite does. Tests that exercise real mode set the flag
-    // themselves and restore it.
-    env: { STUB_MODE: 'true' },
-    // Playwright FIT specs are run by Playwright, not vitest.
+    setupFiles: [
+      './test/setup-obligation-set.js',
+      './test/setup-organisation-context.js'
+    ],
+    // STUB_MODE: run against the stubbed services, not the real ones.
+    // AWS_EMF_ENVIRONMENT: write metric documents to stdout, with no agent.
+    // LOG_FORMAT: write log lines as ECS JSON, the deployed format.
+    env: { STUB_MODE: 'true', AWS_EMF_ENVIRONMENT: 'Local', LOG_FORMAT: 'ecs' },
     exclude: [
       ...configDefaults.exclude,
       'fit/**',
@@ -23,6 +25,8 @@ export default defineConfig({
       include: ['src/**/*.js'],
       exclude: [
         ...configDefaults.exclude,
+        '**/*.test.js',
+        '**/*.fit.spec.js',
         '.public',
         'coverage',
         'postcss.config.js',

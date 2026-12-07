@@ -21,12 +21,12 @@ async function getOidcConfigWithRetry(logger) {
         )
       }
       logger.warn(
-        { err, discoveryUrl, attempt },
-        'OIDC discovery failed, retrying'
+        { err, url: { full: discoveryUrl } },
+        `OIDC discovery failed on attempt ${attempt}, retrying`
       )
       await wait(delayMs)
     }
   }
 }
 
-export { getOidcConfigWithRetry }
+export { getOidcConfigWithRetry, RETRY_DELAYS_MS }

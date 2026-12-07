@@ -1,21 +1,21 @@
+import { journeyEventFields } from '../../../../../../../common/helpers/logging/log-fields.js'
+import { messageNaming } from '../../../../../../../common/helpers/logging/message-naming.js'
 import {
   createPath,
   createRoutePath,
   dashboardPath,
   dashboardRoutePath,
-  hubPath,
   pagePath,
-  pageRoutePath
+  startRoutePath
 } from '../../../../../../shared/paths.js'
+import { organisationIdOf } from '../../../../../../../common/helpers/organisation-id.js'
 import { TEMPLATES } from '../../config.js'
 import { DELETED } from '../../../../../../engine/index.js'
 import {
-  amendJourney,
   listKnownJourneys,
   startJourney
 } from '../../../../../../engine/journey.js'
 import * as kit from '../../../../../../shared/kit.js'
-import { beginOpeningRun } from '../../../../../../flow/run-state.js'
 import { copyFor } from '../../../../../../shared/copy.js'
 import { commodityTypePage } from '../commodity-type/page.js'
 import { dashboardPage } from './page.js'
@@ -100,34 +100,53 @@ export const renderDashboard = async (request, h) => {
 
 const listGet = async (request, h) => renderDashboard(request, h)
 
-const amendPost = async (request, h) => {
-  const journey = await amendJourney(request, h, request.params.journeyId)
-  return h.redirect(journey ? hubPath(journey.journeyId) : dashboardPath())
+const openNewNotification = async (request, h, { entry, startPlace }) => {
+  const journey = await startJourney(request, h)
+  request.logger.info(
+    journeyEventFields({ journeyId: journey.journeyId }),
+    messageNaming('New notification opened', {
+      entry,
+      organisationId: organisationIdOf(request)
+    })
+  )
+  return h.redirect(
+    kit.withTrail(pagePath(journey.journeyId, commodityTypePage.slug), [
+      startPlace
+    ])
+  )
 }
 
-const createPost = async (request, h) => {
-  const journey = await startJourney(request, h)
-  await beginOpeningRun(request, h, journey.journeyId)
-  return h.redirect(pagePath(journey.journeyId, commodityTypePage.slug))
-}
+const createPost = async (request, h) =>
+  openNewNotification(request, h, {
+    entry: 'list-create',
+    startPlace: kit.TRAIL_START.dashboard
+  })
+
+const startGet = async (request, h) =>
+  (
+    await openNewNotification(request, h, {
+      entry: 'start',
+      startPlace: kit.TRAIL_START.ins
+    })
+  ).header('Cache-Control', 'no-store')
 
 export const routes = [
   {
     method: 'GET',
     path: dashboardRoutePath(),
-    options: kit.routeOptions,
+    options: kit.pageRouteOptions(dashboardPage),
     handler: listGet
-  },
-  {
-    method: 'POST',
-    path: pageRoutePath('amend'),
-    options: kit.routeOptions,
-    handler: amendPost
   },
   {
     method: 'POST',
     path: createRoutePath(),
     options: kit.routeOptions,
     handler: createPost
+  },
+  {
+    method: 'GET',
+    path: startRoutePath(),
+    options: kit.routeOptions,
+    handler: startGet
   }
 ]

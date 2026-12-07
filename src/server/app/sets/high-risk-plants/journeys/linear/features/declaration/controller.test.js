@@ -1,29 +1,28 @@
 import { SET_BASE, SET_ID } from '../../../../set.js'
-import {
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi
-} from 'vitest'
+import { describe, expect, it } from 'vitest'
 import * as state from '../../../../../../engine/index.js'
 import { store } from '../../../../../../engine/store.js'
 import { configureRecords } from '../../../../../../engine/persistence/records.js'
-import { configureSession } from '../../../../../../engine/persistence/session.js'
 import { records as recordsStub } from '../../../../../../services/persistence/records/stub/index.js'
 import { records as realRecords } from '../../../../../../services/persistence/records/real/index.js'
-import { session as sessionStub } from '../../../../../../services/persistence/session/stub.js'
-import { journeyRequest, stubH } from '../../../../../../engine/test-support.js'
+import {
+  ecsLine,
+  expectNoRefusalLogged,
+  fetchMock,
+  journeyRequest,
+  resetMocksAndConfigAfterTests,
+  stubH
+} from '../../../../../../engine/test-support.js'
 import {
   COMPLETE_NOTIFICATION,
-  installHighRiskPlantsJourney
+  useStubbedHighRiskPlantsJourney
 } from '../../test-support.js'
 import { lateNotificationIndicator } from '../../../../obligations/index.js'
 import { SYSTEM_POPULATED } from '../../../../../../bridge/obligation-source.js'
+import { createLogger } from '../../../../../../../common/helpers/logging/logger.js'
+import { recordEcsLogLines } from '../../../../../../../common/test-helpers/ecs-log-lines.js'
 import { copy } from './copy/copy.en.js'
-import { routes, meta } from './controller.js'
+import { DECLARATION_REFUSAL, routes, meta } from './controller.js'
 
 const get = routes.find(({ method }) => method === 'GET').handler
 const post = routes.find(({ method }) => method === 'POST').handler
@@ -41,19 +40,9 @@ const setup = async (seed = COMPLETE_NOTIFICATION) => {
 }
 
 describe('declaration', () => {
-  beforeAll(() => {
-    installHighRiskPlantsJourney()
-    configureSession(SET_ID, sessionStub)
-  })
-  beforeEach(() => {
-    configureRecords(SET_ID, recordsStub)
-    store.clear()
-  })
-  afterEach(() => {
-    vi.restoreAllMocks()
-    vi.unstubAllGlobals()
-    configureRecords(SET_ID, recordsStub)
-  })
+  const ecsLog = recordEcsLogLines()
+  useStubbedHighRiskPlantsJourney()
+  resetMocksAndConfigAfterTests()
 
   it('Should own the flow-only declaration and leave lateness system-owned', () => {
     expect(meta.collects).toEqual(['declaration'])
@@ -75,6 +64,28 @@ describe('declaration', () => {
     expect(h.captured.view.context.caption).toBeUndefined()
   })
 
+  it('Should render no status strip on a draft', async () => {
+    const { request, h } = await setup()
+    await get(request, h)
+    expect(h.captured.view.context.journeyStrip).toBeNull()
+  })
+
+  it('Should carry the journey concurrency token to the form', async () => {
+    const { request, h, id } = await setup()
+    await get(request, h)
+    expect(h.captured.view.context.concurrencyToken).toBe(
+      (await store.get(id)).concurrencyToken
+    )
+  })
+
+  it('Should render no status strip on an amendment', async () => {
+    const { request, h, id } = await setup()
+    await store.submit(id)
+    await recordsStub.amend(id)
+    await get(request, h)
+    expect(h.captured.view.context.journeyStrip).toBeNull()
+  })
+
   it.each(['', 'no', ['confirmed', 'no']])(
     'Should refuse invalid declaration %j without writing and preserve the input',
     async (declaration) => {
@@ -87,6 +98,7 @@ describe('declaration', () => {
         { text: copy.errors.declarationRequired, href: '#declaration' }
       ])
       expect((await store.get(id)).answers).toEqual(COMPLETE_NOTIFICATION)
+      expectNoRefusalLogged(request.logger)
     }
   )
 
@@ -94,7 +106,7 @@ describe('declaration', () => {
     [CLOCK, 'on-time'],
     ['2026-03-26T00:00:00Z', 'late']
   ])(
-    'Should commit %s as %s before finalising and ignore forged system input',
+    'Should commit %s as %s before submitting and ignore forged system input',
     async (clock, expected) => {
       const { request, h, id } = await setup()
       request.app.clock = () => new Date(clock)
@@ -102,17 +114,16 @@ describe('declaration', () => {
         declaration: 'confirmed',
         lateNotificationIndicator: 'forged'
       }
-      const finalise = vi.fn(async (...args) => {
+      const submit = async (...args) => {
         expect((await store.get(id)).answers.lateNotificationIndicator).toBe(
           expected
         )
-        return recordsStub.finalise(...args)
-      })
-      configureRecords(SET_ID, { ...recordsStub, finalise })
+        return recordsStub.submit(...args)
+      }
+      configureRecords(SET_ID, { ...recordsStub, submit })
       expect(await post(request, h)).toEqual({
         redirect: `${SET_BASE}/notifications/${id}/confirmation`
       })
-      expect(finalise).toHaveBeenCalledOnce()
       const saved = await store.get(id)
       expect(saved.status).toBe(state.SUBMITTED)
       expect(saved.fulfilment[lateNotificationIndicator.id]).toBeDefined()
@@ -122,13 +133,42 @@ describe('declaration', () => {
     }
   )
 
-  it('Should return an incomplete submission to check answers', async () => {
+  it('Should return an incomplete submission to check answers and log the refusal', async () => {
     const { request, h, id } = await setup({ commodityType: 'potatoes' })
+    request.logger = createLogger()
     request.payload = { declaration: 'confirmed' }
     expect(await post(request, h)).toEqual({
       redirect: `${SET_BASE}/notifications/${id}/notification-view`
     })
-    expect((await store.get(id)).status).toBe(state.DRAFT)
+    const { status, concurrencyToken } = await store.get(id)
+    expect(status).toBe(state.DRAFT)
+    expect(ecsLog.linesAtLevel('info')).toEqual([
+      ecsLine({
+        level: 'info',
+        message: `Declaration refused for concurrencyToken ${concurrencyToken}`,
+        fields: {
+          event: { reference: id, reason: DECLARATION_REFUSAL.review }
+        }
+      })
+    ])
+  })
+
+  it('Should send a copied address that breaks the address-book rules back to check answers, unsubmitted', async () => {
+    const seed = {
+      ...COMPLETE_NOTIFICATION,
+      placeOfDestination: {
+        ...COMPLETE_NOTIFICATION.placeOfDestination,
+        name: ''
+      }
+    }
+    const { request, h, id } = await setup(seed)
+    request.payload = { declaration: 'confirmed' }
+    expect(await post(request, h)).toEqual({
+      redirect: `${SET_BASE}/notifications/${id}/notification-view`
+    })
+    const saved = await store.get(id)
+    expect(saved.status).toBe(state.DRAFT)
+    expect(saved.answers).toEqual(seed)
   })
 
   it('Should redirect submitted GET and POST without changing the original flag', async () => {
@@ -148,7 +188,7 @@ describe('declaration', () => {
     )
   })
 
-  it('Should preserve first-submission lateness when finalising an amendment', async () => {
+  it('Should preserve first-submission lateness when submitting an amendment', async () => {
     const { request, h, id } = await setup({
       ...COMPLETE_NOTIFICATION,
       lateNotificationIndicator: 'on-time'
@@ -164,18 +204,12 @@ describe('declaration', () => {
     )
   })
 
-  it('Should retain values and show the recoverable failure banner when finalise fails', async () => {
+  it('Should retain values and show the recoverable failure banner when submit fails', async () => {
     const { request, h } = await setup()
     request.payload = { declaration: 'confirmed' }
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => ({
-        ok: false,
-        status: 503,
-        statusText: 'Service Unavailable'
-      }))
-    )
-    configureRecords(SET_ID, { ...recordsStub, finalise: realRecords.finalise })
+    fetchMock.enableMocks()
+    fetchMock.mockResponse(async () => ({ status: 503, body: '' }))
+    configureRecords(SET_ID, { ...recordsStub, submit: realRecords.submit })
     expect((await post(request, h)).statusCode).toBe(500)
     expect(h.captured.view.context).toMatchObject({
       recoverableError: true,
@@ -188,7 +222,7 @@ describe('declaration', () => {
     request.payload = { declaration: 'confirmed' }
     configureRecords(SET_ID, {
       ...recordsStub,
-      finalise: async () => {
+      submit: async () => {
         throw new TypeError('unexpected')
       }
     })

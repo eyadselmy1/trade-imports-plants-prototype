@@ -4,9 +4,20 @@ import { config } from '../../config/config.js'
 import { statusCodes } from '../common/constants/status-codes.js'
 import { mockOidcConfig } from '../common/test-helpers/mock-oidc-config.js'
 import { sessionAuth } from '../common/test-helpers/session-auth.js'
+import { defraIdTokenExchangeCall } from '../common/test-helpers/defra-id-network.js'
+import { recordEmfDocuments } from '../common/test-helpers/emf-documents.js'
+import {
+  ECS_PLATFORM_FIELDS,
+  ecsRequestFields,
+  recordEcsLogLines
+} from '../common/test-helpers/ecs-log-lines.js'
 import { verifyToken } from '../../auth/verify-token.js'
 import { getPermissions } from '../../auth/get-permissions.js'
+import { TOKEN_EXCHANGE_STARTED_AT_KEY } from '../../auth/token-exchange-timer.js'
 import { copy as sharedEn } from '../app/shared/copy.en.js'
+import { documentOf } from '../common/test-helpers/document-of.js'
+import { BANNER_CLASSES } from '../app/page-maturity/levels.js'
+import { copy as pageMaturityEn } from '../app/page-maturity/copy/copy.en.js'
 
 vi.mock('../../auth/get-oidc-config.js', () => ({
   getOidcConfig: vi.fn(() => Promise.resolve(mockOidcConfig))
@@ -33,6 +44,7 @@ vi.mock('../../auth/get-permissions.js', () => ({
 const HTTP_STATUS_FOUND = 302
 const MOCK_TOKEN = 'mock-token'
 const SIGNED_OUT_URL = '/signed-out'
+const SIGN_IN_OIDC_URL = '/auth/sign-in-oidc'
 
 const defraIdAuth = (profileOverrides = {}) => ({
   strategy: 'defra-id',
@@ -54,32 +66,39 @@ const expectSessionCookieCleared = (headers) => {
   expect(cookies.join('\n')).toContain('sid=')
 }
 
-describe('#authController', () => {
-  const originalMode = config.get('stubMode')
-  let server
+const originalMode = config.get('stubMode')
+let server
 
+beforeAll(async () => {
+  config.set('stubMode', false)
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => ({ ok: true, json: async () => [] }))
+  )
+  server = await createServer()
+  await server.initialize()
+})
+
+afterAll(async () => {
+  await server.stop({ timeout: 0 })
+  vi.unstubAllGlobals()
+  config.set('stubMode', originalMode)
+})
+
+describe('#authController', () => {
   const signInOidc = (profileOverrides) =>
     server.inject({
       method: 'GET',
-      url: '/auth/sign-in-oidc',
+      url: SIGN_IN_OIDC_URL,
       auth: defraIdAuth(profileOverrides)
     })
 
-  beforeAll(async () => {
-    config.set('stubMode', false)
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => ({ ok: true, json: async () => [] }))
-    )
-    server = await createServer()
-    await server.initialize()
-  })
-
-  afterAll(async () => {
-    await server.stop({ timeout: 0 })
-    vi.unstubAllGlobals()
-    config.set('stubMode', originalMode)
-  })
+  const signInOidcUnauthenticated = (options = {}) =>
+    server.inject({
+      method: 'GET',
+      url: `${SIGN_IN_OIDC_URL}?code=unused&state=unmatched&refresh=1`,
+      ...options
+    })
 
   test('GET /auth/sign-in redirects to home', async () => {
     const { statusCode, headers } = await server.inject({
@@ -161,6 +180,17 @@ describe('#authController', () => {
     expect(getPermissions).not.toHaveBeenCalled()
   })
 
+  test('GET /auth/sign-in-oidc shows the Exploring level in the phase banner of the unauthorised page', async () => {
+    const { payload } = await signInOidc({ organisationId: null })
+    const levelBanner = documentOf(payload).querySelector(
+      `.${BANNER_CLASSES.exploring}`
+    )
+
+    expect(levelBanner.textContent).toContain(
+      pageMaturityEn.levels.exploring.tag
+    )
+  })
+
   test('GET /auth/sign-in-oidc renders unauthorised when token verification fails', async () => {
     verifyToken.mockRejectedValue(new Error('Client request timeout'))
 
@@ -169,7 +199,7 @@ describe('#authController', () => {
     expect(statusCode).toBe(statusCodes.ok)
     expect(payload).toContain(sharedEn.unauthorised.heading)
     expect(payload).toContain(
-      `${sharedEn.unauthorised.title} | ${sharedEn.layout.serviceName}`
+      `${sharedEn.unauthorised.title} - ${sharedEn.layout.serviceName} - ${sharedEn.layout.govukSuffix}`
     )
     expect(headers['set-cookie'] ?? []).not.toContainEqual(
       expect.stringContaining('sid=')
@@ -190,5 +220,124 @@ describe('#authController', () => {
     )
     expect(verifyToken).toHaveBeenCalledWith(MOCK_TOKEN)
     expect(getPermissions).toHaveBeenCalledWith('CRN123', 'org-1', MOCK_TOKEN)
+  })
+
+  describe('the lines a refused sign-in logs', () => {
+    const ecsLog = recordEcsLogLines()
+
+    test('GET /auth/sign-in-oidc logs a token with no organisation at error, with no crn', async () => {
+      await signInOidc({ organisationId: null })
+
+      expect(ecsLog.linesAtLevel('error')).toEqual([
+        {
+          ...ECS_PLATFORM_FIELDS,
+          'log.level': 'error',
+          message: 'Sign-in rejected: missing organisationId in Defra ID token',
+          ...ecsRequestFields(),
+          url: { path: SIGN_IN_OIDC_URL }
+        }
+      ])
+    })
+
+    test('GET /auth/sign-in-oidc logs a sign-in Bell did not authenticate at error, with its error', async () => {
+      await signInOidcUnauthenticated()
+
+      expect(ecsLog.linesAtLevel('error')).toEqual([
+        {
+          ...ECS_PLATFORM_FIELDS,
+          'log.level': 'error',
+          message: 'Bell auth failed for /auth/sign-in-oidc',
+          ...ecsRequestFields(),
+          url: { path: SIGN_IN_OIDC_URL },
+          error: {
+            type: 'Error',
+            message: 'Missing defra-id request token cookie',
+            stack_trace: expect.stringMatching(
+              /^Error: Missing defra-id request token cookie\n/
+            )
+          }
+        }
+      ])
+    })
+  })
+
+  describe('Defra ID token exchange metrics', () => {
+    const emf = recordEmfDocuments()
+
+    test('GET /auth/sign-in-oidc records the Defra ID token exchange it completed', async () => {
+      verifyToken.mockResolvedValue(undefined)
+      getPermissions.mockResolvedValue({ role: 'role', scope: [] })
+
+      const { statusCode, headers } = await server.inject({
+        method: 'GET',
+        url: SIGN_IN_OIDC_URL,
+        auth: defraIdAuth(),
+        app: { [TOKEN_EXCHANGE_STARTED_AT_KEY]: performance.now() }
+      })
+
+      expect(statusCode).toBe(HTTP_STATUS_FOUND)
+      expect(headers.location).toBe('/')
+      expect(await emf.onlyExternalCall()).toEqual({
+        ...defraIdTokenExchangeCall,
+        failure: 0
+      })
+    })
+
+    test('GET /auth/sign-in-oidc records the Defra ID token exchange as failed when sign-in is not authenticated', async () => {
+      const { statusCode, payload } = await signInOidcUnauthenticated({
+        app: { [TOKEN_EXCHANGE_STARTED_AT_KEY]: performance.now() }
+      })
+
+      expect(statusCode).toBe(statusCodes.ok)
+      expect(payload).toContain(sharedEn.unauthorised.heading)
+      expect(await emf.onlyExternalCall()).toEqual({
+        ...defraIdTokenExchangeCall,
+        failure: 1
+      })
+    })
+  })
+})
+
+describe('#authController organisation', () => {
+  const ecsLog = recordEcsLogLines()
+  const ORGANISATION_URL = '/auth/organisation'
+
+  const sessionCookieRedirectingTo = async (redirect) => {
+    const { headers } = await server.inject({
+      method: 'GET',
+      url: `${ORGANISATION_URL}?redirect=${encodeURIComponent(redirect)}`
+    })
+    return []
+      .concat(headers['set-cookie'] ?? [])
+      .map((cookie) => cookie.split(';')[0])
+      .join('; ')
+  }
+
+  test('Should log at warn where the user was going, named in the message, and send them there', async () => {
+    const cookie = await sessionCookieRedirectingTo('/dashboard')
+
+    const { statusCode, headers } = await server.inject({
+      method: 'GET',
+      url: ORGANISATION_URL,
+      auth: defraIdAuth(),
+      headers: { cookie }
+    })
+
+    expect(statusCode).toBe(HTTP_STATUS_FOUND)
+    expect(headers.location).toBe('/dashboard')
+    expect(
+      ecsLog.linesWithMessage(
+        'Organisation route hit after Defra ID strategy finished for redirect /dashboard'
+      )
+    ).toEqual([
+      {
+        ...ECS_PLATFORM_FIELDS,
+        'log.level': 'warn',
+        message:
+          'Organisation route hit after Defra ID strategy finished for redirect /dashboard',
+        ...ecsRequestFields(),
+        url: { path: ORGANISATION_URL }
+      }
+    ])
   })
 })
