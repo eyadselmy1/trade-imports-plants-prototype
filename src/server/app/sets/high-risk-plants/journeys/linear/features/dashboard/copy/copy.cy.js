@@ -1,7 +1,3 @@
-// PROVISIONAL COPY, MACHINE-DRAFT Welsh — not reviewed by a translator. The
-// spec supplies the title, the start button and the four action labels; every
-// other string is a machine draft awaiting the copy pass. Do not ship
-// user-facing without Welsh Language Standards sign-off.
 export const copy = {
   title: 'Gwasanaeth hysbysu mewnforio',
   body:
@@ -29,8 +25,7 @@ export const copy = {
     arrival: 'Cyrraedd',
     consignor: 'Traddodwr',
     created: 'Dyddiad creu',
-    submitted: 'Dyddiad cyflwyno',
-    actions: 'Camau gweithredu'
+    submitted: 'Dyddiad cyflwyno'
   },
   sort: {
     label: 'Trefnu yn ôl',
@@ -61,6 +56,5 @@ export const copy = {
     cancelAmend: 'Canslo diwygiad'
   },
   statusLate: 'Hwyr',
-  actionHidden: (reference) => `hysbysiad ${reference}`,
   emptyText: 'Nid ydych wedi dechrau unrhyw hysbysiadau yn y sesiwn hon.'
 }
